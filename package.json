@@ -1,0 +1,58 @@
+{
+  "name": "@feng0531/dsh-rdc",
+  "version": "0.2.6",
+  "type": "module",
+  "description": "Diagnose graphics issues in RenderDoc captures from DeepSeek Harness",
+  "engines": {
+    "node": ">=22",
+    "dsh": "0.2.3-alpha.2"
+  },
+  "exports": {
+    ".": "./index.mjs",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./client": "./panel/client.js",
+    "./replay": "./src/replay.mjs",
+    "./diagnosis": "./src/diagnosis.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "src",
+    "panel/*.mjs",
+    "panel/*.py",
+    "panel/client.js",
+    "panel/rdc-file-picker.exe",
+    "replay/worker.py",
+    "replay/embedded.py",
+    "replay/scan.py",
+    "replay/trace.py",
+    "replay/remote.py",
+    "cordis.patch.yml",
+    "locale",
+    "icon.svg",
+    "docs/gpu-fixtures.md"
+  ],
+  "scripts": {
+    "build": "node scripts/build-panel.mjs && node scripts/check-bundle.mjs",
+    "test": "node --test test/*.test.mjs panel/test/*.test.mjs"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-tools": "0.2.3-alpha.2",
+    "@deepseek-ai/schemastery": "3.20.0-alpha.2"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-sidebar", "@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-client-locale"]
+    }
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}

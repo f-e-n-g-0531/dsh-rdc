@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "RDC 渲染诊断",
+    "description": "在 DSH 对话中追踪 RenderDoc 抓帧的像素、绘制、资源和画面差异。需要本地 RenderDoc 回放环境。"
+  }
+}

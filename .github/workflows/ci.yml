@@ -1,0 +1,124 @@
+name: RDC Candidate CI
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    name: Windows bundle and CPU tests
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate the DSH bundle and test entry points
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $required = @('package.json', 'package-lock.json', 'scripts/ci/test-install.ps1')
+          if ($env:REF_TYPE -eq 'tag') { $required += 'scripts/ci/test-gpu.ps1' }
+          foreach ($path in $required) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "RDC plugin entry point not implemented: $path" }
+          }
+          $pkg = Get-Content -LiteralPath package.json -Raw | ConvertFrom-Json
+          if ($pkg.name -cne '@feng0531/dsh-rdc' -or -not $pkg.engines.dsh -or -not $pkg.dsh.bundle.patch) {
+            throw 'Expected @feng0531/dsh-rdc, engines.dsh and dsh.bundle.patch in package.json'
+          }
+          if ($pkg.version -cnotmatch '^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$') { throw 'Expected stable X.Y.Z in package.json' }
+          if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -cne "v$($pkg.version)") { throw 'Tag must match package.json version' }
+      - run: npm ci --include=dev --ignore-scripts
+      - run: npm run build
+      - run: npm test
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -B -m unittest discover -s replay
+      - name: Pack and test installation of the exact DSH bundle
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'rdc-candidate'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          npm pack --ignore-scripts --pack-destination $out
+          $pkg = Get-Content -LiteralPath package.json -Raw | ConvertFrom-Json
+          $name = "feng0531-dsh-rdc-$($pkg.version).tgz"
+          $artifact = Join-Path $out $name
+          $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+          ./scripts/ci/test-install.ps1 -PackagePath $artifact
+          if ((Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hash) { throw 'Install smoke test modified the candidate' }
+          Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Value "$hash  $name" -Encoding ascii -NoNewline
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag'
+        with:
+          name: dsh-rdc-candidate-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rdc-candidate/
+          if-no-files-found: error
+          retention-days: 14
+
+  gpu-replay:
+    name: ${{ matrix.vendor }} RDC replay
+    needs: candidate
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    environment: rdc-gpu
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - vendor: AMD
+            runner: rdc-amd
+            pci: VEN_1002
+          - vendor: NVIDIA
+            runner: rdc-nvidia
+            pci: VEN_10DE
+    runs-on: [self-hosted, windows, x64, "${{ matrix.runner }}"]
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Create isolated scratch directory
+        id: scratch
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          "dir=$dir" >> $env:GITHUB_OUTPUT
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsh-rdc-candidate-attempt-${{ github.run_attempt }}
+          path: ${{ steps.scratch.outputs.dir }}
+      - name: Verify hardware and replay a vendor-specific capture
+        env:
+          CANDIDATE_DIR: ${{ steps.scratch.outputs.dir }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          GPU_VENDOR: ${{ matrix.vendor }}
+          GPU_PCI: ${{ matrix.pci }}
+        run: |
+          $adapter = Get-CimInstance Win32_VideoController | Where-Object {
+            $_.PNPDeviceID -like "*$env:GPU_PCI*" -and $_.ConfigManagerErrorCode -eq 0
+          }
+          if (-not $adapter) { throw "No healthy $env:GPU_VENDOR PCI graphics adapter" }
+          $name = "feng0531-dsh-rdc-$($env:RELEASE_TAG.Substring(1)).tgz"
+          $artifact = Join-Path $env:CANDIDATE_DIR $name
+          $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+          $manifest = Get-Content -LiteralPath (Join-Path $env:CANDIDATE_DIR 'SHA256SUMS.txt') -Raw
+          if ($manifest -cne "$hash  $name") { throw "Candidate checksum mismatch: $name" }
+          ./scripts/ci/test-gpu.ps1 -Vendor $env:GPU_VENDOR -PackagePath $artifact

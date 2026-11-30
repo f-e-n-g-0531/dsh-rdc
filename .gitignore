@@ -1,0 +1,7 @@
+node_modules/
+*.tgz
+__pycache__/
+.artifacts/
+.dsh-created-plugins/
+/panel/client.js
+/panel/rdc-file-picker.exe

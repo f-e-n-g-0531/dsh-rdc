@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "RDC graphics diagnosis",
+    "description": "Trace pixels, draws, resources and frame differences in RenderDoc captures from DSH chat. Requires a local RenderDoc replay environment."
+  }
+}

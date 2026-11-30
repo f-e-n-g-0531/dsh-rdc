@@ -1,0 +1,148 @@
+name: Publish RDC Release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable version tag (vX.Y.Z)
+        required: true
+        type: string
+      candidate_run_id:
+        description: Successful version-tag run ID from RDC Candidate CI
+        required: true
+        type: string
+      channel:
+        description: Publication channel
+        type: choice
+        required: true
+        default: github-only
+        options: [github-only, both]
+      publish:
+        description: Confirm publication of a stable GitHub Release
+        default: false
+        type: boolean
+
+permissions: {}
+concurrency:
+  group: rdc-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: inputs.publish && github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: rdc-release
+    permissions:
+      actions: read
+      contents: write
+    env:
+      TAG: ${{ inputs.tag }}
+      RUN_ID: ${{ inputs.candidate_run_id }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check candidate identity and both GPU jobs
+        id: evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$ ]]
+          [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          sha=$(gh api "repos/$GH_REPO/commits/refs%2Ftags%2F$TAG" --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          workflow=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml" --jq .id)
+          run=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
+          filter='select(.workflow_id == $workflow and .head_branch == $tag and .head_sha == $sha
+            and .head_repository.full_name == $repo and .event == "push"
+            and .status == "completed" and .conclusion == "success") | .run_attempt'
+          attempt=$(jq -er --arg tag "$TAG" --arg sha "$sha" --arg repo "$GH_REPO" --argjson workflow "$workflow" "$filter" <<< "$run")
+          jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$attempt/jobs?per_page=100")
+          for name in "Windows bundle and CPU tests" "AMD RDC replay" "NVIDIA RDC replay"; do
+            filter='.jobs | map(select(.name == $name)) | length == 1 and .[0].conclusion == "success"'
+            jq -e --arg name "$name" "$filter" <<< "$jobs" >/dev/null
+          done
+          echo "attempt=$attempt" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.candidate_run_id }}
+          name: dsh-rdc-candidate-attempt-${{ steps.evidence.outputs.attempt }}
+          path: ${{ runner.temp }}/rdc-release
+      - name: Verify bundle identity and SHA-256 before either publication channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED_SHA: ${{ steps.evidence.outputs.sha }}
+          CANDIDATE_DIR: ${{ runner.temp }}/rdc-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$CANDIDATE_DIR"
+          archive="feng0531-dsh-rdc-${TAG#v}.tgz"
+          digest=$(sha256sum "$archive")
+          printf "%s" "$digest" | cmp -s - SHA256SUMS.txt
+          tar -xOf "$archive" package/package.json | jq -e --arg version "${TAG#v}" '.name == "@feng0531/dsh-rdc" and .version == $version and .private != true and (.dsh.bundle.patch | type == "string")' >/dev/null
+          [[ $(gh api "repos/$GH_REPO/commits/refs%2Ftags%2F$TAG" --jq .sha) == "$TESTED_SHA" ]]
+      - uses: actions/setup-node@v4
+        if: inputs.channel == 'both'
+        with:
+          node-version: '22'
+          registry-url: https://registry.npmjs.org/
+      - name: Publish exact tested bundle to npm and check registry integrity
+        if: inputs.channel == 'both'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_AUTOMATION_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          TESTED_SHA: ${{ steps.evidence.outputs.sha }}
+          CANDIDATE_DIR: ${{ runner.temp }}/rdc-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$CANDIDATE_DIR"
+          archive="feng0531-dsh-rdc-${TAG#v}.tgz"
+          export ARTIFACT="$archive"
+          digest=$(sha256sum "$archive")
+          printf "%s" "$digest" | cmp -s - SHA256SUMS.txt
+          [[ $(gh api "repos/$GH_REPO/commits/refs%2Ftags%2F$TAG" --jq .sha) == "$TESTED_SHA" ]]
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { createHash } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+          import { spawnSync } from 'node:child_process';
+          const { TAG, ARTIFACT, NODE_AUTH_TOKEN } = process.env;
+          const integrity = 'sha512-' + createHash('sha512').update(readFileSync(ARTIFACT)).digest('base64');
+          const url = 'https://registry.npmjs.org/@feng0531%2fdsh-rdc/' + TAG.slice(1);
+          async function lookup() {
+            const response = await fetch(url, { signal: AbortSignal.timeout(10000), cache: 'no-store' });
+            if (response.status === 404) return false;
+            assert.ok(response.ok, `npm registry responded ${response.status}`);
+            assert.equal((await response.json()).dist?.integrity, integrity, 'Existing npm version differs from tested artifact');
+            return true;
+          }
+          if (!(await lookup())) {
+            assert.ok(NODE_AUTH_TOKEN, 'Missing NPM_AUTOMATION_TOKEN');
+            const result = spawnSync('npm', ['publish', './' + ARTIFACT, '--ignore-scripts', '--access', 'public', '--registry=https://registry.npmjs.org/'], { stdio: 'inherit' });
+            if (result.error) throw result.error;
+            assert.equal(result.status, 0, 'npm publish failed; inspect registry before retrying');
+            for (let i = 0; i < 10; i++) {
+              if (await lookup()) process.exit(0);
+              if (i < 9) await new Promise(resolve => setTimeout(resolve, 5000));
+            }
+            throw new Error('npm accepted the upload but public integrity is not yet verified');
+          }
+          NODE
+      - name: Verify exact archive and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED_SHA: ${{ steps.evidence.outputs.sha }}
+          CANDIDATE_DIR: ${{ runner.temp }}/rdc-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$CANDIDATE_DIR"
+          archive="feng0531-dsh-rdc-${TAG#v}.tgz"
+          digest=$(sha256sum "$archive")
+          printf "%s" "$digest" | cmp -s - SHA256SUMS.txt
+          [[ $(gh api "repos/$GH_REPO/commits/refs%2Ftags%2F$TAG" --jq .sha) == "$TESTED_SHA" ]]
+          gh release create "$TAG" "$archive" SHA256SUMS.txt --verify-tag --generate-notes --title "dsh-rdc $TAG"
