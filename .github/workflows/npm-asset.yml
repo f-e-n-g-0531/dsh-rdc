@@ -1,0 +1,81 @@
+name: Publish verified RDC release asset to npm
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        required: true
+        type: string
+      commit:
+        required: true
+        type: string
+      sha256:
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: rdc-release-${{ inputs.tag }}
+  cancel-in-progress: false
+jobs:
+  npm:
+    if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TAG: ${{ inputs.tag }}
+      SHA: ${{ inputs.commit }}
+      DIGEST: ${{ inputs.sha256 }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: https://registry.npmjs.org/
+      - name: Verify existing release and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$ ]]
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ && "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$TAG" --jq .sha) == "$SHA" ]]
+          archive="feng0531-dsh-rdc-${TAG#v}.tgz"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | jq -e --arg name "$archive" --arg digest "sha256:$DIGEST" '.draft == false and .prerelease == false and ([.assets[] | select(.name == $name and .digest == $digest)] | length == 1)' >/dev/null
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$archive"
+          printf '%s  %s\n' "$DIGEST" "$archive" | sha256sum --check --strict
+          tar -xOf "$archive" package/package.json | jq -e --arg v "${TAG#v}" '.name == "@feng0531/dsh-rdc" and .version == $v and .private != true and .exports["./client"] == "./panel/client.js"' >/dev/null
+          echo "ARTIFACT=$archive" >> "$GITHUB_ENV"
+      - name: Publish exact archive and verify npm integrity
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_AUTOMATION_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$DIGEST" "$ARTIFACT" | sha256sum --check --strict
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$TAG" --jq .sha) == "$SHA" ]]
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { createHash } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+          import { spawnSync } from 'node:child_process';
+          const { TAG, ARTIFACT, NODE_AUTH_TOKEN } = process.env;
+          const url = 'https://registry.npmjs.org/@feng0531%2fdsh-rdc/' + TAG.slice(1);
+          const integrity = 'sha512-' + createHash('sha512').update(readFileSync(ARTIFACT)).digest('base64');
+          async function lookup() {
+            const r = await fetch(url, { signal: AbortSignal.timeout(10000), cache: 'no-store' });
+            if (r.status === 404) return false;
+            assert.ok(r.ok, `Registry status ${r.status}`);
+            assert.equal((await r.json()).dist?.integrity, integrity, 'Published bytes differ');
+            return true;
+          }
+          if (!(await lookup())) {
+            assert.ok(NODE_AUTH_TOKEN, 'Missing NPM_AUTOMATION_TOKEN');
+            const r = spawnSync('npm', ['publish', './'+ARTIFACT, '--ignore-scripts', '--access', 'public', '--registry=https://registry.npmjs.org/'], { stdio: 'inherit' });
+            if (r.error) throw r.error;
+            assert.equal(r.status, 0, 'Publish failed; check public registry before retry');
+            for (let i=0; i<10; i++) {
+              if (await lookup()) process.exit(0);
+              await new Promise(resolve => setTimeout(resolve, 5000));
+            }
+            throw new Error('npm accepted publish but integrity is not verified yet');
+          }
+          NODE
