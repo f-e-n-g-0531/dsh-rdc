@@ -1,6 +1,6 @@
 {
   "name": "@feng0531/dsh-rdc",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "type": "module",
   "description": "Diagnose graphics issues in RenderDoc captures from DeepSeek Harness",
   "engines": {
@@ -31,7 +31,10 @@
     "cordis.patch.yml",
     "locale",
     "icon.svg",
-    "docs/gpu-fixtures.md"
+    "docs/gpu-fixtures.md",
+    "docs/development.md",
+    "docs/tool.md",
+    "panel/README.md"
   ],
   "scripts": {
     "build": "node scripts/build-panel.mjs && node scripts/check-bundle.mjs",
