@@ -1,3 +1,5 @@
+import { finalFrameProvenance } from './final-frame-provenance.mjs';
+
 // The host binds collect to the already selected local capture. Model output is never a tool request.
 const MODEL_REPLAY_CHARS = 36_000;
 const MODEL_RECENT_STEPS = 5;
@@ -54,7 +56,8 @@ const usage = oneOf('Unused', 'VertexBuffer', 'IndexBuffer', 'StreamOut', 'Indir
   'InputTarget', 'Clear', 'GenMips', 'Resolve', 'ResolveSrc', 'ResolveDst', 'Copy', 'CopySrc', 'CopyDst', 'Barrier',
   'CPUWrite', 'Discard', 'Present', 'ASBuild', 'ASBuildInput', 'ASCopy', 'ASRead',
   ...usageStages.flatMap(stage => ['Constants', 'Resource', 'RWResource'].map(type => `${stage}_${type}`)));
-const writeUsage = oneOf('ColorTarget', 'DepthStencilTarget', 'GenMips', 'Resolve', 'ResolveDst', 'Copy', 'CopyDst',
+const writeUsage = oneOf('ColorTarget', 'DepthStencilTarget', 'GenMips', 'Clear', 'Discard', 'CPUWrite',
+  'Resolve', 'ResolveDst', 'Copy', 'CopyDst',
   ...usageStages.map(stage => `${stage}_RWResource`));
 const transferUsage = oneOf('Resolve', 'ResolveDst', 'Copy', 'CopyDst');
 const scanReasons = ['maxTextures', 'resourceNotTexture', 'maxEventLookupRows', 'eventNotFound', 'maxUsageRows',
@@ -123,7 +126,15 @@ const present = value => {
     writes.omitted = writes.total - writes.items.length;
     if (writes.omitted) writes.complete = false;
   }
+  let latestWriteComplete;
+  if (writes && !writes.complete && Array.isArray(value.writes) &&
+      (value.writesComplete === true || value.latestWriteComplete === true)) {
+    const latest = value.writes.reduce((eid, row) => uint(row?.eventId, 1, value.eventId - 1) ? Math.max(eid, row.eventId) : eid, 0);
+    latestWriteComplete = latest > 0 && writes.items[0]?.eventId === latest &&
+      value.writes.filter(row => row?.eventId === latest).length === writes.items.filter(row => row.eventId === latest).length;
+  }
   return { eventId: value.eventId, resourceId: resourceId(value.resourceId),
+    ...(latestWriteComplete !== undefined && { latestWriteComplete }),
     ...(writes && { writes, writesComplete: writes.complete }) };
 };
 const schemas = {
@@ -181,11 +192,14 @@ function projectEvidence(report, mode) {
     visit(projected);
     if (groups.length === 0) return { projectionOmitted: true };
     const longest = groups.reduce((left, right) => left.items.length >= right.items.length ? left : right);
-    longest.items.pop();
+    const removed = longest.items.pop();
     longest.omitted++;
     if (longest === projected.finalPresent?.writes) {
+      const present = projected.finalPresent;
+      present.latestWriteComplete = (longest.complete || present.latestWriteComplete === true) &&
+        removed.eventId !== longest.items[0].eventId;
       longest.complete = false;
-      projected.finalPresent.writesComplete = false;
+      present.writesComplete = false;
     }
   }
   return projected;
@@ -482,65 +496,14 @@ function modeIsUnsafeAfterTimeout(action, steps) {
   return false;
 }
 
-function finalFollowUp(steps, userPixel, attempt) {
-  const finalPresent = finalPresentOf(steps);
-  if (!finalPresent) return;
-  const { resourceId } = finalPresent;
-  const exact = (eventId, resourceId) => attempt({ mode: 'scan', eventId, resourceId, maxEvents: 1, maxTargets: 1 });
-  for (const write of items(finalPresent.writes)) {
-    const { eventId, sourceResourceId } = write;
-    const draw = findDraw(steps, eventId);
-    let next;
-    if (!draw && (graphicsWriter(write.usage) || write.usage.endsWith('_RWResource'))) {
-      next = attempt({ mode: 'draw', eventId });
-      if (next) return next;
-    }
-    if (userPixel) {
-      const [x, y] = userPixel;
-      next = attempt({ mode: 'pixel', resourceId, throughEventId: eventId, x, y });
-      if (next) return next;
-    }
-    next = exact(eventId, resourceId);
-    if (next) return next;
-    if (sourceResourceId) {
-      next = exact(eventId, sourceResourceId);
-      if (next) return next;
-    }
-    const foundAnomaly = steps.some(step => step.action.mode === 'scan' && step.action.eventId === eventId &&
-      anomalies(step).length);
-    if (foundAnomaly) break;
-    if (draw && drawTargets(draw).includes(resourceId)) {
-      // These are input snapshots at the producer event, not writes by that event.
-      for (const binding of items(draw.pipeline?.bindings)) {
-        if (binding.kind !== 'readOnly' || binding.stage !== 'Pixel' || binding.staticallyUnused !== false ||
-            !binding.resourceId || binding.resourceId === resourceId) continue;
-        next = exact(eventId, binding.resourceId);
-        if (next) return next;
-        next = attempt({ mode: 'resource', resourceId: binding.resourceId });
-        if (next) return next;
-        const history = steps.find(step => step.action.mode === 'resource' &&
-          step.evidence?.resource?.resourceId === binding.resourceId)?.evidence;
-        // A partial usage list cannot identify the nearest writer. Do not guess a producer from it.
-        if (!history?.resource.texture || history.usagesComplete !== true || history.usages?.omitted !== 0) continue;
-        const nearest = items(history.usages).filter(row => positive(row.eventId) && row.eventId < eventId &&
-          (writeUsage(row.usage) || ['Clear', 'Discard', 'CPUWrite'].includes(row.usage)))
-          .sort((a, b) => b.eventId - a.eventId)[0];
-        // Do not scan an older graphics write as the producer if the input was subsequently cleared or replaced.
-        if (nearest && writeUsage(nearest.usage)) {
-          next = exact(nearest.eventId, binding.resourceId);
-          if (next) return next;
-        }
-      }
-    }
-  }
-}
-
 function followUp(steps, hintEventId, symptom, attempted, preferPresent = false) {
   const unused = action => action && !attempted.has(selectorKey(action));
   const attempt = plan => {
     const action = actionFor(plan);
     return unused(action) && !modeIsUnsafeAfterTimeout(action, steps) ? action : undefined;
   };
+  if (preferPresent && finalPresentOf(steps)) return finalFrameProvenance(steps, symptomPixel(symptom), attempt).nextAction;
+
   const scans = steps.filter(step => step.action.mode === 'scan');
   const broad = scans.some(({ action }) => action.eventId === undefined && action.resourceId === undefined);
   const candidates = scans.flatMap(step => items(step.evidence?.scan?.candidates)).filter(row =>
@@ -555,8 +518,6 @@ function followUp(steps, hintEventId, symptom, attempted, preferPresent = false)
       ...(sample === undefined ? {} : { sample }) });
     if (action) return action;
   }
-
-  if (preferPresent && finalPresentOf(steps)) return finalFollowUp(steps, userPixel, attempt);
 
   const knownEventIds = [...new Set(steps.flatMap(step => {
     const e = step.evidence;
@@ -690,18 +651,19 @@ export function projectLocalInputs(raw) {
 
 // The prompt is a window, not the evidence ledger. Give recent attempts full context and
 // keep a few anomaly-bearing steps available by their original citation numbers.
-function projectForModel(steps) {
+function projectForModel(steps, provenance) {
   const recent = steps.slice(-MODEL_RECENT_STEPS).reverse();
   const anomalySteps = [];
   for (let i = steps.length - recent.length - 1; i >= 0 && anomalySteps.length < 2; i--) {
     if (anomalies(steps[i]).length) anomalySteps.push(steps[i]);
   }
   const selected = [];
-  let remaining = MODEL_REPLAY_CHARS;
+  let remaining = MODEL_REPLAY_CHARS - (provenance ? JSON.stringify(provenance).length : 0);
   const presented = steps.find(step => step.evidence?.finalPresent);
   for (const step of new Set([...recent.slice(0, 2), ...anomalySteps, ...(presented ? [presented] : []), ...recent.slice(2)])) {
-    const size = JSON.stringify(step).length + 1;
-    if (size <= remaining) { selected.push(step); remaining -= size; }
+    const { timings: _localOnly, ...projected } = step;
+    const size = JSON.stringify(projected).length + 1;
+    if (size <= remaining) { selected.push(projected); remaining -= size; }
   }
   return selected.sort((a, b) => a.index - b.index);
 }
@@ -712,7 +674,7 @@ function coverageForModel(coverage) {
     ? { total: value.length, recentIndices: value.slice(-MODEL_RECENT_STEPS) } : value]));
 }
 
-function makePrompt(phase, symptom, steps, coverage, localInputs) {
+function makePrompt(phase, symptom, steps, coverage, localInputs, provenance) {
   const next = phase === 'final'
     ? [
         'Return one JSON object {"text":"...","verdict":{"headline":"...","finding":"...","status":"supported"}}.',
@@ -721,7 +683,7 @@ function makePrompt(phase, symptom, steps, coverage, localInputs) {
         'Any supplied IDs must be observed together in the cited step. Only nominal observed findings may cite shaderResourceId; do not treat a bound shader as the cause.',
         'For supported cite the 1-based evidenceStep with the typed anomaly; do not attach a shader ID. For observed cite a step containing the fact. Omit unknown IDs and guessed root causes.',
         'Cleared or all-zero snapshots, query selectors, absent lookups, skipped targets and frame inventory are not anomalies. No-anomaly samples do not establish that the frame was clean.',
-        'Final Present identifies the displayed resource; finalChainChecked means that its latest recorded graphics producer and target were verified, not that the entire chain was checked. Explicit input snapshots are not writes at the selected event. Treat timeouts as unmeasured gaps.',
+        'Final Present identifies the displayed resource; finalChainChecked only verifies the latest recorded graphics producer and target. Provenance edges are resource-level, not pixel mappings or proof of causation. Input scan observations are post-event readbacks, not shader-sampled values. Treat all gaps as unresolved.',
         'If localInputs are provided, incorporate actual checks into the first-pass conclusion and state the gaps. A matching local PE/PDB pair is not a captured module match. Cache listing is not shader-variant matching. No capture callstacks means no C++ source attribution from this capture.',
       ].join(' ')
     : [
@@ -733,10 +695,10 @@ function makePrompt(phase, symptom, steps, coverage, localInputs) {
         'trace(eventId,x,y,sample?,primitive?). Integers only; event IDs start at 1; scan caps 1–32; resourceId = ResourceId::<positive decimal>.',
         'No paths, replay targets, access changes, or tool options. After the first replay, use evidence-grounded selectors only. Do not repeat selectors or vary limits without recorded truncation.',
       ].join(' ');
-  const replayAttempts = projectForModel(steps);
+  const replayAttempts = projectForModel(steps, provenance);
   const scope = 'Replay attempts shown are a bounded subset; missing entries are not evidence of absence. Cite only displayed evidence.';
   return [instructions, next, scope, JSON.stringify({ symptom, replayAttempts,
-    omittedReplayAttempts: steps.length - replayAttempts.length, coverage: coverageForModel(coverage), localInputs })].join('\n');
+    omittedReplayAttempts: steps.length - replayAttempts.length, coverage: coverageForModel(coverage), localInputs, provenance })].join('\n');
 }
 
 function symptomEventId(symptom) {
@@ -761,6 +723,22 @@ function summarizeCoverage(steps, stopReason) {
   };
 }
 
+// Local reporting only: timing never enters the model evidence projection.
+function localReplayTiming(value) {
+  if (value?.schemaVersion !== 1) return;
+  const duration = ms => Number.isFinite(ms) && ms >= 0;
+  const host = Object.fromEntries(['totalMs', 'processMs', 'reportDecodeMs']
+    .filter(key => duration(value.host?.[key])).map(key => [key, value.host[key]]));
+  const phases = {};
+  for (const key of ['replayInit', 'open', 'eventSwitch', 'readback', 'decode']) {
+    const phase = value.phases?.[key];
+    if (duration(phase?.ms) && Number.isSafeInteger(phase.calls) && phase.calls > 0) {
+      phases[key] = { ms: phase.ms, calls: phase.calls };
+    }
+  }
+  if (Object.keys(host).length || Object.keys(phases).length) return { schemaVersion: 1, host, phases };
+}
+
 function diagnosisError(code, message) {
   return Object.assign(new Error(message), { code });
 }
@@ -777,12 +755,13 @@ export async function runDiagnosis({ collect, generate, record = () => {}, signa
     try { await record(structuredClone(step)); }
     catch { throw diagnosisError('AI_RECORD', 'AI diagnosis could not record progress.'); }
   };
-  const request = async (phase, coverage) => {
+  const request = async (phase, coverage, provenance) => {
     check();
     let output;
-    try { output = await generate(makePrompt(phase, description, steps, coverage, support), { signal }); }
-    catch {
+    try { output = await generate(makePrompt(phase, description, steps, coverage, support, provenance), { signal }); }
+    catch (error) {
       check();
+      if (error?.code === 'AI_RECORD') throw diagnosisError('AI_RECORD', 'The diagnostic request could not be recorded.');
       throw diagnosisError('AI_MODEL', 'The diagnosis model request failed.');
     }
     check();
@@ -800,8 +779,11 @@ export async function runDiagnosis({ collect, generate, record = () => {}, signa
   const nextGrounded = () => followUp(steps, hintEventId, description, attempted, preferPresent);
   let progressed = false;
   let stopReason;
+  let localFallback;
+  let fallbackStart = 0;
   while (true) {
     check();
+    if (localFallback && steps.length - fallbackStart >= 12) { stopReason = 'localFallbackBudget'; break; }
     // Reserve one exact index for the terminal journal entry.
     if (!Number.isSafeInteger(steps.length + 2)) { stopReason = 'indexRangeExhausted'; break; }
     let action;
@@ -809,27 +791,41 @@ export async function runDiagnosis({ collect, generate, record = () => {}, signa
       action = actionFor({ mode: 'draw', eventId: hintEventId });
     } else if (steps.length === 0 && startFromFrame) {
       action = actionFor({ mode: 'frame' });
-    } else if (preferPresent && finalPresentOf(steps) && (action = nextGrounded())) {
-      // The target-bound path takes precedence over model suggestions while it can progress.
+    } else if (preferPresent && finalPresentOf(steps)) {
+      action = nextGrounded();
+      if (!action) { stopReason = 'groundedFollowUpExhausted'; break; }
     } else if (startFromFrame && steps.length === 1) {
       action = nextGrounded();
       if (!action) { stopReason = hadTimeout(steps) ? 'noNewEvidence' : 'groundedFollowUpExhausted'; break; }
     } else if (steps.length && !progressed) {
       action = nextGrounded();
       if (!action) { stopReason = 'noNewEvidence'; break; }
-    } else {
-      const plan = await request('plan');
-      const finish = object(plan) && Object.keys(plan).length === 1 && plan.finish === true && steps.length > 0;
-      if (!finish) {
-        action = actionFor(plan);
-        if (!action) throw diagnosisError('AI_PLAN', 'The diagnosis model returned an unsupported action.');
-      }
-      if (finish) action = nextGrounded();
+    } else if (localFallback) {
+      action = nextGrounded();
       if (!action) { stopReason = 'groundedFollowUpExhausted'; break; }
-      if (attempted.has(selectorKey(action))) { stopReason = 'repeatedSelector'; break; }
-      if (steps.length && !grounded(action, steps, hintEventId, userPixel)) {
-        action = nextGrounded();
+    } else {
+      let finish;
+      try {
+        const plan = await request('plan');
+        finish = object(plan) && Object.keys(plan).length === 1 && plan.finish === true && steps.length > 0;
+        if (!finish && !(action = actionFor(plan))) {
+          throw diagnosisError('AI_PLAN', 'The diagnosis model returned an unsupported action.');
+        }
+      } catch (error) {
+        if (error?.code !== 'AI_MODEL' && !(error?.code === 'AI_PLAN' && steps.length)) throw error;
+        localFallback = error.code;
+        fallbackStart = steps.length;
+        action = steps.length ? nextGrounded() : actionFor({ mode: 'frame' });
         if (!action) { stopReason = 'noNewEvidence'; break; }
+      }
+      if (!localFallback) {
+        if (finish) action = nextGrounded();
+        if (!action) { stopReason = 'groundedFollowUpExhausted'; break; }
+        if (attempted.has(selectorKey(action))) { stopReason = 'repeatedSelector'; break; }
+        if (steps.length && !grounded(action, steps, hintEventId, userPixel)) {
+          action = nextGrounded();
+          if (!action) { stopReason = 'noNewEvidence'; break; }
+        }
       }
     }
     const key = selectorKey(action);
@@ -837,15 +833,17 @@ export async function runDiagnosis({ collect, generate, record = () => {}, signa
     attempted.add(key);
     const replay = { index: steps.length + 1, kind: 'evidence', action, status: 'running' };
     await journal(replay);
-    let evidence, errorCode;
+    let evidence, timings, errorCode;
     try {
       check();
       const report = await collect(Object.freeze({ ...action }), { signal });
       check();
       evidence = projectEvidence(report, action.mode);
+      timings = localReplayTiming(report.timings);
     } catch (error) { errorCode = replayErrorCode(error?.code); } // Never retain raw replay errors.
     const settled = { ...replay, status: cancelled() ? 'cancelled' : evidence ? 'completed' : 'failed' };
     if (evidence) settled.evidence = evidence;
+    if (timings) settled.timings = timings;
     if (errorCode && settled.status === 'failed') settled.errorCode = errorCode;
     await journal(settled);
     check();
@@ -854,23 +852,29 @@ export async function runDiagnosis({ collect, generate, record = () => {}, signa
   }
 
   const coverage = summarizeCoverage(steps, stopReason);
+  const provenance = preferPresent ? finalFrameProvenance(steps, userPixel).provenance : undefined;
   const conclusion = { index: steps.length + 1, kind: 'final', status: 'running' };
   await journal(conclusion);
   let result;
   try {
-    result = conclusionFor(await request('final', coverage), steps);
+    if (localFallback) throw diagnosisError(localFallback, 'Model-assisted planning could not continue.');
+    result = conclusionFor(await request('final', coverage, provenance), steps);
     if (!result) throw diagnosisError('AI_PLAN', 'The diagnosis model returned an unsupported conclusion.');
   } catch (error) {
     const finalStep = { ...conclusion, status: cancelled() ? 'cancelled' : 'failed' };
     await journal(finalStep);
     check();
-    if (error?.code !== 'AI_PLAN') throw error;
-    const finding = '模型结论格式未通过校验。本次保留已采集的回放证据，未采用模型结论，也未判定根因。';
+    if (!['AI_PLAN', 'AI_MODEL'].includes(error?.code)) throw error;
+    const unavailable = error.code === 'AI_MODEL';
+    const finding = unavailable
+      ? '未取得模型结论。请查看本机已完成的取证及未测范围；这些记录不等于已判定根因。'
+      : '模型结论格式未通过校验。本次保留已采集的回放证据，未采用模型结论，也未判定根因。';
     return { text: finding, verdict: { headline: '未生成有效结论', finding, status: 'inconclusive' },
-      conclusionStatus: 'invalidFormat', coverage, steps: [...steps, finalStep] };
+      conclusionStatus: unavailable ? 'modelUnavailable' : 'invalidFormat',
+      coverage, ...(provenance && { provenance }), steps: [...steps, finalStep] };
   }
   const finalStep = { ...conclusion, status: 'completed' };
   await journal(finalStep);
   check();
-  return { ...result, coverage, steps: [...steps, finalStep] };
+  return { ...result, coverage, ...(provenance && { provenance }), steps: [...steps, finalStep] };
 }

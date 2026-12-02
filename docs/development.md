@@ -17,7 +17,9 @@
 
 - `npm ci --ignore-scripts`，然后运行 `npm run build`、`npm test` 和 `python -B -m unittest discover -s replay`。CPU 测试覆盖工具契约、工作区边界、诊断规则和模拟回放协议，不需 GPU。
 - `npm pack --ignore-scripts` 后，用 `scripts/ci/test-install.ps1 -PackagePath <tgz>` 在临时目录安装同一包，使用真实 Cordis/DSH 工具注册服务调用 `status`，不修改用户配置、不启动桌面 GUI。
-- `scripts/ci/test-gpu.ps1 -Vendor AMD|NVIDIA -PackagePath <tgz>` 使用 Runner 本地配置的捕获样本，复核实际回放厂商及预期诊断。缺少驱动、样本、后端或断言时失败；样本配置见 [GPU 验收](docs/gpu-fixtures.md)。
+- `scripts/ci/test-gpu.ps1 -Vendor AMD|NVIDIA -PackagePath <tgz>` 使用 Runner 本地配置的捕获样本，复核实际回放厂商及预期诊断。缺少驱动、样本、后端或断言时失败；样本配置见 [GPU 验收](gpu-fixtures.md)。
+- 使用本机可信夹具运行 [回放性能基线](replay-baseline.md)，对比首条符合预期的证据耗时和分段计时；该入口不替代候选包真机门禁。
+- 面板验收与工具安装冒烟分开：用本机可信抓帧检查资源链和双帧定点对照；模拟模型断连时，确认面板仍展示本机证据。软件回归不能替代真实 GPU 回放，也不表示桌面界面已实点通过。
 
 ## GitHub 仓库设置
 

@@ -200,13 +200,12 @@ def scan(replay):
                         reason = "maxReadbackBytes"
                     else:
                         if not selected:
-                            replay.controller.SetFrameEvent(eid, True)
-                            replay.check_fatal()
+                            replay.set_frame_event(eid)
                             selected = True
                             evidence["eventsReplayed"] += 1
                         budget -= expected
                         sub = replay.rd.Subresource(mip, layer, 0)
-                        data = replay.controller.GetTextureData(texture.resourceId, sub)
+                        data = replay.timings.call("readback", replay.controller.GetTextureData, texture.resourceId, sub)
                         replay.check_fatal()
                         if not isinstance(data, (bytes, bytearray)) or len(data) != expected:
                             reason = "unexpectedReadback"
@@ -215,7 +214,8 @@ def scan(replay):
                     skips[reason] += 1
                     continue
                 row["status"] = "scanned"
-                evidence["candidateCount"] += _measure(data, decoder, channels, row, evidence, black_examples)
+                evidence["candidateCount"] += replay.timings.call(
+                    "decode", _measure, data, decoder, channels, row, evidence, black_examples)
                 if not measured:
                     measured = True
                     evidence["eventsScanned"] += 1

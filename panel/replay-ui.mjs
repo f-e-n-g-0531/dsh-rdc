@@ -48,7 +48,9 @@ async function executableStatus(saved, lookup, candidates) {
 
 function assertPayload(action, args) {
   const fields = { status: [], progress: [], pickCapture: [], pickExecutable: [], pickPath: ['kind'], clearPath: ['kind'], checkPath: ['kind'], inputImage: ['captureId', 'runId', 'stepIndex', 'bindingIndex'], scan: ['captureId'], diagnose: ['captureId', 'symptom'],
-    pixel: ['captureId', 'scanId', 'row'], trace: ['captureId', 'scanId', 'row'] };
+    pixel: ['captureId', 'scanId', 'row'], trace: ['captureId', 'scanId', 'row'], pickComparisonCapture: [],
+    comparePixels: ['captureId', 'comparisonCaptureId', 'eventId', 'resourceId', 'comparisonEventId',
+      'comparisonResourceId', ...PIXEL_POINT] };
   if (!Object.hasOwn(fields, action) || !args || typeof args !== 'object' || Array.isArray(args) ||
     Object.keys(args).some(k => !fields[action].includes(k))) {
     denied('REQUEST', 'Unsupported RDC diagnostics request.');
@@ -115,6 +117,38 @@ function projection(report, action) {
   denied('RESULT', 'The installed replay backend returned unexpected evidence.');
 }
 
+const PIXEL_POINT = ['x', 'y', 'mip', 'slice', 'sample'];
+const validUint = (value, min = 0) => Number.isSafeInteger(value) && value >= min && value <= 0xfffffffe;
+const resourceNumber = /^(?:ResourceId::)?([1-9][0-9]{0,19})$/;
+function comparisonSelection(eventId, resourceId) {
+  const number = typeof resourceId === 'string' && resourceNumber.exec(resourceId)?.[1];
+  if (!validUint(eventId, 1) || !number || BigInt(number) > 0xffffffffffffffffn) {
+    denied('COMPARISON_INPUT', 'Each capture requires its own EID and RenderDoc resource ID.');
+  }
+  return { eventId, resourceId: `ResourceId::${number}` };
+}
+
+function sameCapture(left, right) {
+  return left.path.toLowerCase() === right.path.toLowerCase() || left.identity === right.identity;
+}
+
+function comparisonEvidence(report, selection, point) {
+  const { adapter, limitations, evidence } = report ?? {};
+  const context = { ...selection, adapter, limitations };
+  const { eventId, resourceId } = selection;
+  if (!Array.isArray(evidence?.history) || evidence.resourceId !== resourceId || evidence.throughEventId !== eventId ||
+      PIXEL_POINT.some(key => evidence[key] !== point[key])) return { ...context, status: 'selectionUnavailable' };
+  // Earlier writes belong to the history query, not the requested event. Do not align fragments across captures.
+  const rows = evidence.history.filter(row => row?.eventId === eventId);
+  const historyComplete = evidence.historyComplete === true;
+  if (!rows.length) return { ...context, historyComplete, status: 'eventUnavailable' };
+  const cap = 64;
+  return { ...context, status: 'observed', historyComplete, omittedRows: Math.max(0, rows.length - cap),
+    rows: rows.slice(0, cap).map(({ fragmentIndex, before, shader, after, failures, passed }) =>
+      ({ fragmentIndex, before, shader, after, failures, passed })),
+  };
+}
+
 const inventoryKey = path => createHash('sha256').update(path).digest('hex');
 const inventoryKinds = ['pdb', 'shaderCache'];
 function cachedInventory(raw, path) {
@@ -137,6 +171,7 @@ export function createReplayUi({ getBackend, getSaved, save, pick, diagnose, exp
   const shutdown = new AbortController();
   let work;
   let capture;
+  let comparisonCapture;
   let scan;
   let investigation;
   let inputEvidence;
@@ -185,6 +220,7 @@ export function createReplayUi({ getBackend, getSaved, save, pick, diagnose, exp
       return { ...result, checkedAt };
     }
     if (capture && capture.peer !== peer) capture = scan = inputEvidence = undefined;
+    if (comparisonCapture && comparisonCapture.peer !== peer) comparisonCapture = undefined;
     if (action === 'pickPath' || action === 'clearPath') {
       const kind = args.kind;
       const key = kind === 'pdbFile' ? 'pdb' : kind === 'shaderCacheFile' ? 'shaderCache' : kind;
@@ -212,14 +248,76 @@ export function createReplayUi({ getBackend, getSaved, save, pick, diagnose, exp
       inputEvidence = undefined;
       return { state: 'configured', path: validated };
     }
-    if (action === 'pickCapture') {
-      const path = await pick('capture', capture ? dirname(capture.path) : undefined, signal);
+    if (action === 'pickCapture' || action === 'pickComparisonCapture') {
+      const comparing = action === 'pickComparisonCapture';
+      const current = comparing ? comparisonCapture ?? capture : capture;
+      const path = await pick('capture', current ? dirname(current.path) : undefined, signal);
       if (path === null) return null;
       const checked = await verifyCapture(path, backend.prepareRequest);
       signal.throwIfAborted();
-      capture = { ...checked, id: randomUUID(), peer };
-      scan = inputEvidence = undefined;
-      return { id: capture.id, path: capture.path };
+      const selected = { ...checked, id: randomUUID(), peer };
+      if (comparing) {
+        if (capture && sameCapture(selected, capture)) denied('COMPARISON_SAME', 'Choose a different capture for side B.');
+        comparisonCapture = selected;
+      } else {
+        capture = selected;
+        scan = inputEvidence = undefined;
+      }
+      return { id: selected.id, path: selected.path };
+    }
+    if (action === 'comparePixels') {
+      if (!capture || capture.id !== args.captureId || !comparisonCapture || comparisonCapture.id !== args.comparisonCaptureId) {
+        denied('COMPARISON_CAPTURE', 'Select both captures again.');
+      }
+      if (sameCapture(capture, comparisonCapture)) denied('COMPARISON_SAME', 'Choose two different captures.');
+      const point = Object.fromEntries(PIXEL_POINT.map(key => [key, args[key]]));
+      if (!PIXEL_POINT.every(key => validUint(point[key]))) {
+        denied('COMPARISON_INPUT', 'Specify a shared integer X, Y, mip, slice and sample.');
+      }
+      const selectionA = comparisonSelection(args.eventId, args.resourceId);
+      const selectionB = comparisonSelection(args.comparisonEventId, args.comparisonResourceId);
+      const renderDoc = await status();
+      if (!['configured', 'detected'].includes(renderDoc.state)) denied('NO_RENDERDOC', 'Choose an installed qrenderdoc.exe first.');
+      const selectedA = capture;
+      const selectedB = comparisonCapture;
+      const stillSelected = async selected => {
+        signal.throwIfAborted();
+        try {
+          const checked = await verifyCapture(selected.path, backend.prepareRequest);
+          signal.throwIfAborted();
+          if (checked.path === selected.path && checked.identity === selected.identity) return true;
+        } catch { signal.throwIfAborted(); }
+        if (capture === selected) capture = scan = inputEvidence = undefined;
+        if (comparisonCapture === selected) comparisonCapture = undefined;
+        return false;
+      };
+      const replay = async (selected, selection) => {
+        if (!await stillSelected(selected)) return { ...selection, status: 'captureUnavailable' };
+        try {
+          const report = await backend.collectEvidence({ mode: 'pixel', capture: selected.path, replayTarget: 'local',
+            ...selection, throughEventId: selection.eventId, ...point },
+          { workspace: selected.replayRoot, qrenderdoc: renderDoc.path, signal });
+          signal.throwIfAborted();
+          return comparisonEvidence(report, selection, point);
+        } catch (error) {
+          signal.throwIfAborted();
+          const timedOut = error?.code === 'REPLAY_TIMEOUT' || /timed out/i.test(error?.message ?? '');
+          return { ...selection, status: timedOut ? 'replayTimeout' : 'replayUnavailable' };
+        }
+      };
+      // Keep the same serialized local replay lane as the other panel operations.
+      let left = await replay(selectedA, selectionA);
+      if (left.status !== 'captureUnavailable' && !await stillSelected(selectedA)) {
+        left = { ...selectionA, status: 'captureUnavailable' };
+      }
+      let right = await replay(selectedB, selectionB);
+      if (right.status !== 'captureUnavailable' && !await stillSelected(selectedB)) {
+        right = { ...selectionB, status: 'captureUnavailable' };
+      }
+      if (left.status !== 'captureUnavailable' && !await stillSelected(selectedA)) {
+        left = { ...selectionA, status: 'captureUnavailable' };
+      }
+      return { point, left, right };
     }
     if (!capture || capture.id !== args.captureId) denied('CAPTURE', 'Select the capture again.');
     const checked = await verifyCapture(capture.path, backend.prepareRequest);
@@ -361,5 +459,5 @@ export function createReplayUi({ getBackend, getSaved, save, pick, diagnose, exp
     return value;
   }
 
-  return { dispatch, async dispose() { shutdown.abort(); await work?.catch(() => {}); capture = scan = undefined; } };
+  return { dispatch, async dispose() { shutdown.abort(); await work?.catch(() => {}); capture = comparisonCapture = scan = inputEvidence = undefined; } };
 }

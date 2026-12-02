@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { mkdtemp, open, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { performance } from 'node:perf_hooks';
 import { basename, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -17,7 +18,8 @@ export async function embeddedReplay(binary, root, query, { signal, seconds, lim
     const result = join(tmp, "result.json");
     await writeFile(request, JSON.stringify(query) + "\n", { flag: "wx", mode: 0o600 });
     signal?.throwIfAborted();
-    const code = await new Promise((resolve, reject) => {
+    const { code, processMs } = await new Promise((resolve, reject) => {
+      const processStart = performance.now();
       const child = spawn(exe, ["--python", script], {
         cwd: root, shell: false, windowsHide: true, stdio: "ignore",
         env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1", DSH_RDC_REQUEST_FILE: request, DSH_RDC_RESULT_FILE: result, DSH_RDC_EMBEDDED_SCRIPT: script },
@@ -34,14 +36,14 @@ export async function embeddedReplay(binary, root, query, { signal, seconds, lim
       child.once("close", (status) => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", abort);
-        if (failure) reject(failure); else resolve(status);
+        if (failure) reject(failure); else resolve({ code: status, processMs: performance.now() - processStart });
       });
     });
     let handle;
     try {
       handle = await open(result, "r");
       if ((await handle.stat()).size > limit) throw new Error("Embedded RenderDoc replay evidence exceeded 1 MiB");
-      return { code, raw: await handle.readFile({ encoding: "utf8" }) };
+      return { code, processMs, bytes: await handle.readFile() };
     } catch (error) {
       if (error.code === "ENOENT") throw new Error(`Embedded RenderDoc returned no evidence (exit ${code})`);
       throw error;

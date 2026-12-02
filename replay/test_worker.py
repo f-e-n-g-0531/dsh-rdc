@@ -123,7 +123,9 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(evidence["actions"], [])
         self.assertEqual(evidence["finalPresent"], {
             "eventId": 25, "resourceId": "ResourceId::42", "writesComplete": True,
-            "writes": [{"eventId": 17, "usage": "ColorTarget"},
+            "writes": [{"eventId": 22, "usage": "CPUWrite"},
+                       {"eventId": 18, "usage": "Clear"},
+                       {"eventId": 17, "usage": "ColorTarget"},
                        {"eventId": 7, "usage": "CS_RWResource"}],
         })
 
@@ -168,8 +170,19 @@ class ReplayTests(unittest.TestCase):
         replay.frame()
         final = report["evidence"]["finalPresent"]
         self.assertFalse(final["writesComplete"])
+        self.assertTrue(final["latestWriteComplete"])
         self.assertEqual([row["eventId"] for row in final["writes"]], list(range(49, 33, -1)))
         self.assertTrue(any("Final Present writes truncated" in text for text in report["limitations"]))
+
+    def test_frame_reports_when_latest_present_writer_group_is_truncated(self):
+        replay, report, _ = self.fixture({})
+        actions = replay.controller.GetRootActions()
+        actions[1].eventId = 60
+        actions[1].flags = Flags.Present
+        actions[1].copyDestination = 42
+        replay.controller.GetUsage = lambda _: [S(eventId=59, usage="ColorTarget")] * 17
+        replay.frame()
+        self.assertFalse(report["evidence"]["finalPresent"]["latestWriteComplete"])
 
     def test_usage_keeps_optional_view_and_native_enum_name(self):
         replay, report, _ = self.fixture({"resourceId": "42"})

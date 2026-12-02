@@ -1,6 +1,6 @@
 {
   "name": "@feng0531/dsh-rdc",
-  "version": "0.2.7",
+  "version": "0.3.0",
   "type": "module",
   "description": "Diagnose graphics issues in RenderDoc captures from DeepSeek Harness",
   "engines": {
@@ -33,6 +33,7 @@
     "icon.svg",
     "docs/gpu-fixtures.md",
     "docs/development.md",
+    "docs/replay-baseline.md",
     "docs/tool.md",
     "panel/README.md"
   ],

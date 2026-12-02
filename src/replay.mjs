@@ -2,11 +2,25 @@ import { spawn } from 'node:child_process';
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { performance } from 'node:perf_hooks';
 import { embeddedReplay } from './embedded.mjs';
 
 const worker = fileURLToPath(new URL('../replay/worker.py', import.meta.url));
 const limit = 1024 * 1024;
 const seconds = 75;
+const timingPhases = ['replayInit', 'open', 'eventSwitch', 'readback', 'decode'];
+
+function observedPhases(value, processMs) {
+  const phases = {};
+  for (const name of timingPhases) {
+    const row = value?.[name];
+    if (Number.isSafeInteger(row?.calls) && row.calls > 0 && row.calls <= 128
+      && Number.isFinite(row.ms) && row.ms >= 0 && row.ms <= processMs) {
+      phases[name] = { calls: row.calls, ms: row.ms };
+    }
+  }
+  return phases;
+}
 export const replayModes = Object.freeze(['pixel', 'draw', 'resource', 'frame', 'scan', 'trace']);
 const modes = new Set(replayModes);
 
@@ -111,14 +125,39 @@ export async function prepareRequest(input, { workspace = process.cwd() } = {}) 
 }
 
 export async function collectEvidence(input, options = {}) {
+  const start = performance.now();
   const signal = options.signal;
   signal?.throwIfAborted();
   const { root, query, selection } = await prepareRequest(input, options);
   signal?.throwIfAborted();
   const python = options.python ?? process.env.DSH_RDC_PYTHON ?? (process.platform === "win32" ? "python" : "python3");
   const embedded = options.qrenderdoc ?? (options.python === undefined ? process.env.DSH_RDC_QRENDERDOC : undefined);
-  const report = embedded ? await embeddedReplay(embedded, root, query, { signal, seconds, limit })
-    .then(({ code, raw }) => decodeReport(raw, code, query)) : await new Promise((accept, reject) => {
+  const payload = embedded ? await embeddedReplay(embedded, root, query, { signal, seconds, limit })
+    : await pythonReplay(python, root, query, signal);
+  const decodeStart = performance.now();
+  const report = decodeReport(payload.bytes.toString("utf8"), payload.code, query, payload.detail);
+  const reportDecodeMs = performance.now() - decodeStart;
+  const phases = observedPhases(report.timings, payload.processMs);
+  const { timingVersions, ...evidenceReport } = report;
+  const versions = {};
+  for (const key of ["python", "renderdoc"]) {
+    if (typeof timingVersions?.[key] === "string" && /^[0-9][A-Za-z0-9.+_-]{0,63}$/.test(timingVersions[key])) {
+      versions[key] = timingVersions[key];
+    }
+  }
+  const selected = { ...selection, ...report.selection };
+  return { ...evidenceReport, selection: selected, timings: {
+    schemaVersion: 1,
+    transport: embedded ? "qrenderdoc" : "python",
+    host: { totalMs: performance.now() - start, processMs: payload.processMs, reportDecodeMs },
+    phases,
+    versions,
+  } };
+}
+
+function pythonReplay(python, root, query, signal) {
+  return new Promise((accept, reject) => {
+    const processStart = performance.now();
     const child = spawn(python, ["-B", "-X", "utf8", worker], {
       cwd: root, windowsHide: true, shell: false, stdio: ["pipe", "pipe", "pipe"],
     });
@@ -152,13 +191,11 @@ export async function collectEvidence(input, options = {}) {
       clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
       if (failure) return reject(failure);
-      const detail = Buffer.concat(err).toString("utf8").trim();
-      try { accept(decodeReport(Buffer.concat(out).toString("utf8"), code, query, detail)); }
-      catch (error) { reject(error); }
+      const processMs = performance.now() - processStart;
+      accept({ code, processMs, bytes: Buffer.concat(out), detail: Buffer.concat(err).toString("utf8").trim() });
     });
     child.stdin.end(JSON.stringify(query) + "\n");
   });
-  return { ...report, selection: { ...selection, ...report.selection } };
 }
 
 function decodeReport(raw, code, query, detail = "") {

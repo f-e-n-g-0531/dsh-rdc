@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from replay import scan
+from replay.worker import CaptureReplay
 
 
 def texture(resource=42, *, count=4, size=4, comp_type="Float", fmt_type="Regular",
@@ -40,8 +41,8 @@ class ScanTests(unittest.TestCase):
                  GetUsage=lambda resource: [S(eventId=eid, usage=kind) for eid, kind in usages.get(resource, [])],
                  GetRootActions=lambda: [S(eventId=7, children=[S(eventId=13, children=[], events=[])],
                                            events=[S(eventId=5)])])
-        return S(query=query, controller=ctrl, rd=S(Subresource=lambda *args: args), evidence={},
-                 limits=[], check_fatal=lambda: None)
+        ctrl.GetAPIProperties = lambda: S(pipelineType="D3D12", localRenderer="D3D12", degraded=False)
+        return CaptureReplay(S(Subresource=lambda *args: args), ctrl, query, {"evidence": {}, "limitations": []})
 
     def test_clear_and_write_outputs_and_read_only_exclusion(self):
         replay = self.fixture({}, textures=[texture(43), texture()], usages={

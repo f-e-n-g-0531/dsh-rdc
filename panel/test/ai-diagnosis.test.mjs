@@ -203,7 +203,7 @@ test('settles cancellation after collection without issuing the next request or 
 test('settles final model failures and does not forward rejected output or error text', async () => {
   const seen = [];
   let calls = 0;
-  await assert.rejects(runDiagnosis({
+  const result = await runDiagnosis({
     symptom: '画面异常',
     async generate() {
       if (++calls === 1) return '{"mode":"scan"}';
@@ -211,7 +211,10 @@ test('settles final model failures and does not forward rejected output or error
     },
     collect: async () => report('scan'),
     record: async step => { seen.push(step); },
-  }), error => error.code === 'AI_MODEL' && !error.message.includes('secret'));
+  });
+  assert.equal(result.conclusionStatus, 'modelUnavailable');
+  assert.equal(result.steps[0].status, 'completed');
+  assert.doesNotMatch(JSON.stringify(result), /secret/);
   assert.deepEqual(seen.at(-1), { index: 2, kind: 'final', status: 'failed' });
 });
 
@@ -472,13 +475,13 @@ test('starts at the verified final writer, skips unrelated events, then samples 
       if (action.mode === 'frame') return report('frame', {
         actions: [{ eventId: 15, flags: ['Drawcall'] }],
         finalPresent: { eventId: 9702, resourceId: '841', writesComplete: true, name: 'native-private', writes: [
-          { eventId: 9701, usage: 'PS_Resource' }, { eventId: 12, usage: 'Clear' },
+          { eventId: 19, usage: 'PS_Resource' }, { eventId: 12, usage: 'Clear' },
           { eventId: 9699, usage: 'ColorTarget', sourceResourceId: '99', name: 'native-private' },
           { eventId: 9702, usage: 'ColorTarget' },
         ] },
       });
       if (action.mode === 'draw') return report('draw', { event: { eventId: action.eventId, flags: ['Drawcall'], outputs: ['841'] },
-        pipeline: { bindings: [
+        pipeline: { bindingsComplete: true, bindings: [
           { kind: 'readOnly', stage: 'Pixel', staticallyUnused: true, resourceId: '999' },
           { kind: 'readOnly', stage: 'Pixel', staticallyUnused: false, resourceId: '7206' },
         ] } });
@@ -491,11 +494,16 @@ test('starts at the verified final writer, skips unrelated events, then samples 
         coverage: { scope: 'explicitSnapshot', eventId: action.eventId, resourceId: '7206', complete: true } } });
     },
   });
-  assert.deepEqual(calls, [{ mode: 'frame' }, { mode: 'draw', eventId: 9699 }, exact(9699, 841), exact(9699, 7206),
-    { mode: 'resource', resourceId: 'ResourceId::7206' }, exact(9680, 7206)]);
+  assert.deepEqual(calls, [{ mode: 'frame' }, { mode: 'draw', eventId: 9699 }, exact(9699, 841),
+    { mode: 'resource', resourceId: 'ResourceId::7206' }, exact(9699, 7206),
+    { mode: 'draw', eventId: 9680 }, exact(9680, 7206)]);
+  assert.deepEqual(result.provenance.edges.map(edge => edge.kind), ['presentWriter', 'shaderInput', 'priorWriter']);
+  assert.deepEqual(result.provenance.edges[2].evidenceSteps, [2, 4]);
   assert.deepEqual(result.steps, records.filter(step => step.status !== 'running'));
-  assert.deepEqual(result.steps[0].evidence.finalPresent, { eventId: 9702, resourceId: 'ResourceId::841', writesComplete: false,
-    writes: { total: 4, omitted: 3, complete: false, items: [{ eventId: 9699, usage: 'ColorTarget' }] } });
+  assert.deepEqual(result.steps[0].evidence.finalPresent, { eventId: 9702, resourceId: 'ResourceId::841', writesComplete: false, latestWriteComplete: true,
+    writes: { total: 4, omitted: 2, complete: false, items: [
+      { eventId: 9699, usage: 'ColorTarget' }, { eventId: 12, usage: 'Clear' },
+    ] } });
   assert.equal(result.coverage.finalPresentKnown, true);
   assert.equal(result.coverage.finalChainChecked, true);
   assert.deepEqual(result.coverage.unavailableSteps, [3]);
@@ -503,7 +511,7 @@ test('starts at the verified final writer, skips unrelated events, then samples 
   assert.equal(result.verdict.status, 'inconclusive');
 });
 
-test('records the existing timeout failure forms and continues only on distinct grounded segments', async () => {
+test('records timeout gaps without substituting an unrelated older Present writer', async () => {
   for (const thrown of [false, true]) {
     const calls = [];
     const result = await runDiagnosis({
@@ -523,9 +531,10 @@ test('records the existing timeout failure forms and continues only on distinct 
       },
     });
     assert.deepEqual(calls.map(a => [a.mode, a.eventId, a.maxEvents, a.maxTargets]), [
-      ['frame'], ['draw', 24], ['scan', 24, 1, 1], ['draw', 23], ['scan', 23, 1, 1],
+      ['frame'], ['draw', 24], ['scan', 24, 1, 1],
     ].map(row => [...row, ...Array(4 - row.length).fill(undefined)]));
-    assert.deepEqual(result.coverage.completedSteps, [1, 2, 4, 5]);
+    assert.deepEqual(result.coverage.completedSteps, [1, 2]);
+    assert.ok(result.provenance.gaps.some(gap => gap.code === 'replayTimeout' && gap.evidenceStep === 3));
     assert.deepEqual(result.coverage.timeoutSteps, [3]);
     assert.deepEqual(result.coverage.failedSteps, [3]);
     assert.equal(result.coverage.finalPresentKnown, true);
@@ -547,7 +556,9 @@ test('uses user pixel coordinates on the final output and does not mistake a tra
   });
   assert.deepEqual(calls, [{ mode: 'frame' }, { mode: 'pixel', x: 7, y: 8, resourceId: 'ResourceId::8', throughEventId: 105 },
     { mode: 'scan', eventId: 105, resourceId: 'ResourceId::8', maxEvents: 1, maxTargets: 1 },
-    { mode: 'scan', eventId: 105, resourceId: 'ResourceId::7', maxEvents: 1, maxTargets: 1 }]);
+    { mode: 'resource', resourceId: 'ResourceId::7' }]);
+  assert.deepEqual(result.provenance.edges.map(edge => edge.kind), ['presentWriter', 'transferSource']);
+  assert.ok(result.provenance.gaps.some(gap => gap.code === 'usageUnavailable'));
   assert.equal(result.coverage.finalPresentKnown, true);
   assert.equal(result.coverage.finalChainChecked, false);
 });

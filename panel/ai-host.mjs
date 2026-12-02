@@ -61,12 +61,11 @@ export function createDiagnosisHost(ctx, { runtime = loadRuntime } = {}) {
   let loading;
   async function createRecord() {
     const selection = ctx.agentDefaultModel?.currentSelection?.();
-    if (!selection?.provider || !selection?.model || typeof ctx.llm?.prepareCall !== 'function') {
-      throw error('AI_MODEL', 'Select an available default model in DSH settings.');
-    }
-    const { provider, model, reasoningEffort } = selection;
-    const route = Object.freeze({ provider, model, maxTokens: MAX_RESPONSE_TOKENS,
-      ...(reasoningEffort === undefined ? {} : { reasoningEffort }) });
+    // A missing route disables model requests, not local replay or its journal.
+    const route = selection?.provider && selection?.model && typeof ctx.llm?.prepareCall === 'function'
+      ? Object.freeze({ provider: selection.provider, model: selection.model, maxTokens: MAX_RESPONSE_TOKENS,
+        ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }) })
+      : undefined;
     const profileDir = ctx.profileContext?.dir;
     if (!profileDir || !isAbsolute(profileDir)) throw error('AI_RECORD', 'No local DSH profile directory is available.');
     const id = randomUUID();
@@ -118,6 +117,7 @@ export function createDiagnosisHost(ctx, { runtime = loadRuntime } = {}) {
       const signal = typeof inputSignal?.throwIfAborted === 'function' ? inputSignal : inputSignal?.signal;
       assertSafePrompt(prompt);
       signal?.throwIfAborted();
+      if (!route) throw error('AI_MODEL', 'Select an available default model in DSH settings.');
       let call;
       try { call = await ctx.llm.prepareCall(route, signal); }
       catch {

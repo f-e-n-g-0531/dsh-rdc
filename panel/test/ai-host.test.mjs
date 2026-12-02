@@ -66,6 +66,20 @@ test('rejects paths, cancelled requests and missing journals before dispatch', o
   assert.deepEqual(await readdir(journal), []);
 });
 
+test('records local steps even when no default model is configured', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'rdc-ai-no-model-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const host = createDiagnosisHost({ profileContext: { dir } }, {
+    runtime: async () => ({ Session: { create: id => ({ header: { id } }) } }),
+  });
+  const run = await host.createRecord();
+  await run.record({ index: 1, kind: 'evidence', status: 'completed', action: { mode: 'frame' } });
+  await assert.rejects(run.generate('clean prompt'), { code: 'AI_MODEL' });
+  await run.saveConclusion('本机证据已保留。');
+  const log = await readFile(join(dir, 'rdc-ai-diagnosis', `${run.id}.jsonl`), 'utf8');
+  assert.deepEqual(log.trim().split('\n').map(line => JSON.parse(line).kind), ['rdc-ai-diagnosis', 'step', 'conclusion']);
+});
+
 test('rejects redirected journal storage', options, async t => {
   const { host, journal } = await fixture(t);
   const outside = await mkdtemp(join(tmpdir(), 'rdc-ai-outside-'));

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import sys
+from time import perf_counter_ns
 
 
 MODES = {"pixel", "draw", "resource", "frame", "scan", "trace"}
@@ -32,13 +33,34 @@ UINT_MAX = 0xfffffffe
 MAX_PRESENT_WRITES = 16
 PRESENT_TRANSFER_USAGES = {"Copy": "Copy", "CopyDst": "Copy",
                            "Resolve": "Resolve", "ResolveDst": "Resolve"}
-PRESENT_WRITE_USAGES = {"ColorTarget", "DepthStencilTarget", "GenMips"} | {
+PRESENT_WRITE_USAGES = {"ColorTarget", "DepthStencilTarget", "GenMips", "Clear", "Discard", "CPUWrite"} | {
     f"{stage}_RWResource" for stage in ("VS", "HS", "DS", "GS", "PS", "CS", "TS", "MS", "All")
 }
 
 
 class ReplayError(Exception):
     pass
+
+
+class ReplayTimings:
+    """Fixed phase aggregates. Count invocations, never store per-event samples."""
+    def __init__(self, report):
+        self.phases = report.setdefault("timings", {})
+
+    @contextlib.contextmanager
+    def phase(self, name):
+        start = perf_counter_ns()
+        try:
+            yield
+        finally:
+            elapsed = perf_counter_ns() - start
+            row = self.phases.setdefault(name, {"calls": 0, "ms": 0.0})
+            row["calls"] += 1
+            row["ms"] += elapsed / 1_000_000
+
+    def call(self, name, operation, *args):
+        with self.phase(name):
+            return operation(*args)
 
 
 def clipped(value, length=120):
@@ -295,6 +317,7 @@ class CaptureReplay:
         self.query = query
         self.evidence = report["evidence"]
         self.limits = report["limitations"]
+        self.timings = ReplayTimings(report)
         self.props = controller.GetAPIProperties()
         observed = enum_name(self.props.vendor).upper() if hasattr(self.props, "vendor") else "UNKNOWN"
         adapter = {"api": enum_name(self.props.pipelineType),
@@ -326,13 +349,16 @@ class CaptureReplay:
     def action(self, event):
         return next((a for a, _ in self.actions() if a.eventId == event), None)
 
+    def set_frame_event(self, event):
+        self.timings.call("eventSwitch", self.controller.SetFrameEvent, event, True)
+        self.check_fatal()
+
     def event(self, event):
         action = self.action(event)
         if action is None:
             self.limits.append(f"Event {event} is not a RenderDoc action; no pipeline was selected.")
             return None
-        self.controller.SetFrameEvent(event, True)
-        self.check_fatal()
+        self.set_frame_event(event)
         return action
 
     def action_row(self, action, structured):
@@ -441,8 +467,12 @@ class CaptureReplay:
             if source is not None and source != resource_id:
                 row["sourceResourceId"] = source
             writes.append(row)
-        return {"eventId": event_id, "resourceId": resource_id,
-                "writes": writes, "writesComplete": complete}
+        result = {"eventId": event_id, "resourceId": resource_id,
+                  "writes": writes, "writesComplete": complete}
+        if not complete:
+            # If the extra row has the same EID as the first, more rows for that event were cut.
+            result["latestWriteComplete"] = latest[MAX_PRESENT_WRITES][0] < latest[0][0]
+        return result
 
     def graphics_state(self):
         api = enum_name(self.props.pipelineType)
@@ -655,10 +685,10 @@ class CaptureReplay:
         if cutoff is not None:
             self.evidence["throughEventId"] = cutoff
         if final_usage:
-            self.controller.SetFrameEvent(final_usage, True)
-            self.check_fatal()
+            self.set_frame_event(final_usage)
             sub = self.rd.Subresource(mip, layer, sample)
-            history = self.controller.PixelHistory(texture.resourceId, x, y, sub, self.rd.CompType.Typeless)
+            history = self.timings.call("readback", self.controller.PixelHistory,
+                                        texture.resourceId, x, y, sub, self.rd.CompType.Typeless)
         else:
             history = []
         comp = enum_name(texture.format.compType)
@@ -677,7 +707,10 @@ class CaptureReplay:
             self.limits.append("Depth history arrays contain one depth component; stencil values are not emitted.")
         rows = (pixel_row(mod, color_type, components, depth) for mod in history
                 if cutoff is None or mod.eventId <= cutoff)
-        entries, complete = bounded(rows, 1024, "Pixel history", self.limits)
+        if final_usage:
+            entries, complete = self.timings.call("decode", bounded, rows, 1024, "Pixel history", self.limits)
+        else:
+            entries, complete = bounded(rows, 1024, "Pixel history", self.limits)
         self.evidence.update(history=entries, historyComplete=complete)
         if not entries:
             self.limits.append("RenderDoc did not report pixel modifications for this selection; "
@@ -686,11 +719,25 @@ class CaptureReplay:
 
 def collect(query, report, renderdoc=None):
     validate(query)
+    timings = ReplayTimings(report)
     with contextlib.ExitStack() as stack:
-        rd = renderdoc if renderdoc is not None else load_module(stack)
-        if renderdoc is None:
-            rd.InitialiseReplay(rd.GlobalEnvironment(), [])
-            stack.callback(rd.ShutdownReplay)
+        rd = renderdoc
+        if rd is None:
+            with timings.phase("replayInit"):
+                rd = load_module(stack)
+                rd.InitialiseReplay(rd.GlobalEnvironment(), [])
+                stack.callback(rd.ShutdownReplay)
+        # Version metadata is best effort; unsupported RenderDoc builds still replay.
+        versions = {"python": ".".join(map(str, sys.version_info[:3]))}
+        getter = getattr(rd, "GetVersionString", None)
+        if getter:
+            try:
+                version = getter()
+                if isinstance(version, str) and re.fullmatch(r"[0-9][A-Za-z0-9.+_-]{0,63}", version):
+                    versions["renderdoc"] = version
+            except Exception:
+                pass
+        report["timingVersions"] = versions
         opts = rd.ReplayOptions()
         if "vendor" in query:
             opts.forceGPUVendor = getattr(rd.GPUVendor, VENDORS[query["vendor"].upper()])
@@ -702,24 +749,26 @@ def collect(query, report, renderdoc=None):
             if query["mode"] == "trace":
                 raise ReplayError("Shader tracing currently requires local replay on the target hardware.")
             try:
-                ctrl = stack.enter_context(open_remote(rd, os.environ.get("DSH_RDC_REMOTE_HOST"),
-                                                        os.environ.get("DSH_RDC_REMOTE_CAPTURE"), opts))
+                with timings.phase("open"):
+                    ctrl = stack.enter_context(open_remote(rd, os.environ.get("DSH_RDC_REMOTE_HOST"),
+                                                           os.environ.get("DSH_RDC_REMOTE_CAPTURE"), opts))
             except RemoteReplayError:
                 raise ReplayError("Configured RenderDoc remote replay failed; check host, file and compatible versions.") from None
             report["replayTarget"] = "remote"
             report["limitations"].append("Remote replay uses an operator-provisioned capture; no file was uploaded.")
         else:
-            cap = rd.OpenCaptureFile()
-            stack.callback(cap.Shutdown)
-            status = cap.OpenFile(query["capture"], "rdc", None)
-            if not status_ok(rd, status):
-                raise ReplayError("RenderDoc could not open the capture: " + clipped(status, 300))
-            if cap.LocalReplaySupport() == rd.ReplaySupport.Unsupported:
-                raise ReplayError("RenderDoc does not support local replay of this capture.")
-            status, ctrl = cap.OpenCapture(opts, None)
-            if not status_ok(rd, status) or ctrl is None:
-                raise ReplayError("RenderDoc could not start local replay: " + clipped(status, 300))
-            stack.callback(ctrl.Shutdown)
+            with timings.phase("open"):
+                cap = rd.OpenCaptureFile()
+                stack.callback(cap.Shutdown)
+                status = cap.OpenFile(query["capture"], "rdc", None)
+                if not status_ok(rd, status):
+                    raise ReplayError("RenderDoc could not open the capture: " + clipped(status, 300))
+                if cap.LocalReplaySupport() == rd.ReplaySupport.Unsupported:
+                    raise ReplayError("RenderDoc does not support local replay of this capture.")
+                status, ctrl = cap.OpenCapture(opts, None)
+                if not status_ok(rd, status) or ctrl is None:
+                    raise ReplayError("RenderDoc could not start local replay: " + clipped(status, 300))
+                stack.callback(ctrl.Shutdown)
             report["replayTarget"] = "local"
         replay = CaptureReplay(rd, ctrl, query, report)
         if query.get("replayTarget") == "remote" and "vendor" in query:
