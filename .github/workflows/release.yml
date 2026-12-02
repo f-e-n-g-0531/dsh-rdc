@@ -27,14 +27,17 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
+  verify:
     if: inputs.publish && github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    environment: rdc-release
+    outputs:
+      attempt: ${{ steps.evidence.outputs.attempt }}
+      sha: ${{ steps.evidence.outputs.sha }}
+      digest: ${{ steps.archive.outputs.digest }}
     permissions:
       actions: read
-      contents: write
+      contents: read
     env:
       TAG: ${{ inputs.tag }}
       RUN_ID: ${{ inputs.candidate_run_id }}
@@ -69,6 +72,7 @@ jobs:
           name: dsh-rdc-candidate-attempt-${{ steps.evidence.outputs.attempt }}
           path: ${{ runner.temp }}/rdc-release
       - name: Verify bundle identity and SHA-256 before either publication channel
+        id: archive
         env:
           GH_TOKEN: ${{ github.token }}
           TESTED_SHA: ${{ steps.evidence.outputs.sha }}
@@ -80,19 +84,39 @@ jobs:
           archive="feng0531-dsh-rdc-${TAG#v}.tgz"
           digest=$(sha256sum "$archive")
           printf "%s" "$digest" | cmp -s - SHA256SUMS.txt
+          echo "digest=${digest%% *}" >> "$GITHUB_OUTPUT"
           tar -xOf "$archive" package/package.json | jq -e --arg version "${TAG#v}" '.name == "@feng0531/dsh-rdc" and .version == $version and .private != true and (.dsh.bundle.patch | type == "string")' >/dev/null
           [[ $(gh api "repos/$GH_REPO/commits/refs%2Ftags%2F$TAG" --jq .sha) == "$TESTED_SHA" ]]
+
+  npm:
+    if: inputs.channel == 'both'
+    needs: verify
+    environment: npm-release
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_REPO: ${{ github.repository }}
+      TESTED_SHA: ${{ needs.verify.outputs.sha }}
+      TESTED_DIGEST: ${{ needs.verify.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.candidate_run_id }}
+          name: dsh-rdc-candidate-attempt-${{ needs.verify.outputs.attempt }}
+          path: ${{ runner.temp }}/rdc-release
       - uses: actions/setup-node@v4
-        if: inputs.channel == 'both'
         with:
           node-version: '22'
           registry-url: https://registry.npmjs.org/
       - name: Publish exact tested bundle to npm and check registry integrity
-        if: inputs.channel == 'both'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_AUTOMATION_TOKEN }}
           GH_TOKEN: ${{ github.token }}
-          TESTED_SHA: ${{ steps.evidence.outputs.sha }}
           CANDIDATE_DIR: ${{ runner.temp }}/rdc-release
         shell: bash
         run: |
@@ -102,6 +126,7 @@ jobs:
           export ARTIFACT="$archive"
           digest=$(sha256sum "$archive")
           printf "%s" "$digest" | cmp -s - SHA256SUMS.txt
+          [[ "${digest%% *}" == "$TESTED_DIGEST" ]]
           [[ $(gh api "repos/$GH_REPO/commits/refs%2Ftags%2F$TAG" --jq .sha) == "$TESTED_SHA" ]]
           node --input-type=module <<'NODE'
           import assert from 'node:assert/strict';
@@ -130,10 +155,31 @@ jobs:
             throw new Error('npm accepted the upload but public integrity is not yet verified');
           }
           NODE
+
+  publish:
+    if: ${{ !cancelled() && needs.verify.result == 'success' && (inputs.channel == 'github-only' || needs.npm.result == 'success') }}
+    needs: [verify, npm]
+    environment: rdc-release
+    permissions:
+      actions: read
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_REPO: ${{ github.repository }}
+      TESTED_SHA: ${{ needs.verify.outputs.sha }}
+      TESTED_DIGEST: ${{ needs.verify.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.candidate_run_id }}
+          name: dsh-rdc-candidate-attempt-${{ needs.verify.outputs.attempt }}
+          path: ${{ runner.temp }}/rdc-release
       - name: Verify exact archive and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TESTED_SHA: ${{ steps.evidence.outputs.sha }}
           CANDIDATE_DIR: ${{ runner.temp }}/rdc-release
         shell: bash
         run: |
@@ -142,5 +188,6 @@ jobs:
           archive="feng0531-dsh-rdc-${TAG#v}.tgz"
           digest=$(sha256sum "$archive")
           printf "%s" "$digest" | cmp -s - SHA256SUMS.txt
+          [[ "${digest%% *}" == "$TESTED_DIGEST" ]]
           [[ $(gh api "repos/$GH_REPO/commits/refs%2Ftags%2F$TAG" --jq .sha) == "$TESTED_SHA" ]]
           gh release create "$TAG" "$archive" SHA256SUMS.txt --verify-tag --generate-notes --notes "Validation: Windows build, software regression tests, and isolated candidate installation passed. AMD/NVIDIA hardware replay was not run for this release." --title "dsh-rdc $TAG"

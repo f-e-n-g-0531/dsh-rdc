@@ -24,7 +24,8 @@
 ## GitHub 仓库设置
 
 - 保护正式版本标签，限制谁可创建、移动或删除。配置 `rdc-release` 环境，仅允许默认分支，按需增加人工审批；工作流不会自动配置这些保护。
-- 只有 `both` 渠道需要在发布环境中配置 `NPM_AUTOMATION_TOKEN`，并确认 npm scope 有发布权限。
+- 配置 `npm-release` 环境，仅允许默认分支，按需增加人工审批。常规 `both` 和补发 npm 作业均使用此环境；`github-only` 不进入该环境。
+- `NPM_AUTOMATION_TOKEN` 只注入 npm 发布步骤。建议将 Secret 配置在 `npm-release` 环境，并确认它可发布目标 npm 包；现有仓库级 Secret 在未迁移前仍可使用。
 
 ### 已发布 GitHub、尚未发布 npm 时
 
