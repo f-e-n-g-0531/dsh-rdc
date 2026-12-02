@@ -40,7 +40,7 @@ jobs:
       RUN_ID: ${{ inputs.candidate_run_id }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Check candidate identity and both GPU jobs
+      - name: Check candidate identity and Windows software gate
         id: evidence
         env:
           GH_TOKEN: ${{ github.token }}
@@ -58,10 +58,8 @@ jobs:
             and .status == "completed" and .conclusion == "success") | .run_attempt'
           attempt=$(jq -er --arg tag "$TAG" --arg sha "$sha" --arg repo "$GH_REPO" --argjson workflow "$workflow" "$filter" <<< "$run")
           jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$attempt/jobs?per_page=100")
-          for name in "Windows bundle and CPU tests" "AMD RDC replay" "NVIDIA RDC replay"; do
-            filter='.jobs | map(select(.name == $name)) | length == 1 and .[0].conclusion == "success"'
-            jq -e --arg name "$name" "$filter" <<< "$jobs" >/dev/null
-          done
+          filter='.jobs | map(select(.name == "Windows bundle and CPU tests")) | length == 1 and .[0].status == "completed" and .[0].conclusion == "success"'
+          jq -e "$filter" <<< "$jobs" >/dev/null
           echo "attempt=$attempt" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
@@ -145,4 +143,4 @@ jobs:
           digest=$(sha256sum "$archive")
           printf "%s" "$digest" | cmp -s - SHA256SUMS.txt
           [[ $(gh api "repos/$GH_REPO/commits/refs%2Ftags%2F$TAG" --jq .sha) == "$TESTED_SHA" ]]
-          gh release create "$TAG" "$archive" SHA256SUMS.txt --verify-tag --generate-notes --title "dsh-rdc $TAG"
+          gh release create "$TAG" "$archive" SHA256SUMS.txt --verify-tag --generate-notes --notes "Validation: Windows build, software regression tests, and isolated candidate installation passed. AMD/NVIDIA hardware replay was not run for this release." --title "dsh-rdc $TAG"

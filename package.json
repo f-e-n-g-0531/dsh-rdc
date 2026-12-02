@@ -1,6 +1,6 @@
 {
   "name": "@feng0531/dsh-rdc",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "description": "Diagnose graphics issues in RenderDoc captures from DeepSeek Harness",
   "engines": {

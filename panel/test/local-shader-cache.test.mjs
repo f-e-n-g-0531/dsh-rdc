@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -12,7 +12,9 @@ const win = process.platform === 'win32';
 async function temp(t) {
   const root = await mkdtemp(join(tmpdir(), 'rdc-local-cache-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  return root;
+  // Windows can provide TEMP as an 8.3 alias. Use the canonical fixture root
+  // without relaxing the production check or the explicit junction test below.
+  return realpath(root);
 }
 
 function sevenZip() {

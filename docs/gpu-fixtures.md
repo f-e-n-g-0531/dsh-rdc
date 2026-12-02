@@ -8,6 +8,8 @@ Runner 需要 PowerShell 7、Node.js 22 或更高版本、npm，以及可导入 
 匹配 Python 环境。必要时用 `DSH_RDC_PYTHON` 指定解释器，用 `DSH_RDC_RENDERDOC_DIR`
 指定 RenderDoc 模块目录。夹具需使用支持 Pixel History 的图形 API 和驱动。
 
+本验收是在有对应显卡和可信夹具的机器上独立运行的可选检查。GitHub 候选 CI 不运行真机回放；未运行时不能视为通过。
+
 ## 清单格式
 
 下面是格式示例，文件名、事件、资源和坐标均为占位值，不代表已采集或验证的夹具。
