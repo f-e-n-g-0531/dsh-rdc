@@ -4,7 +4,7 @@
 
 ## 安装
 
-需要 **Windows x64**、**DSH `0.2.3-alpha.2`** 和已安装的 **RenderDoc**。
+需要 **Windows x64**、**DSH 0.2.3（alpha.2 至 alpha.4）或 0.3.0（alpha.1、rc.1 至 rc.3）** 和已安装的 **RenderDoc**。
 
 ### 方式一：从 npm 安装（推荐）
 
