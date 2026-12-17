@@ -1,6 +1,6 @@
 {
   "name": "@feng0531/dsh-rdc",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "type": "module",
   "description": "Diagnose graphics issues in RenderDoc captures from DeepSeek Harness",
   "engines": {
@@ -52,7 +52,11 @@
     "client": {
       "platform": "web",
       "immediately": true,
-      "inject": ["@deepseek-ai/dsh-client-ui-sidebar", "@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-client-locale"]
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-locale"
+      ]
     }
   },
   "publishConfig": {
